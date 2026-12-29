@@ -10,6 +10,7 @@ from telegram.ext import Application, ChatMemberHandler, CommandHandler, Message
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("forcejoin")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
@@ -265,7 +266,7 @@ async def main():
     app.add_handler(CallbackQueryHandler(verify, pattern=r"^verify:"))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, on_message))
 
-    webhook_secret = os.environ["WEBHOOK_SECRET"]
+    webhook_secret = hashlib.sha256(os.environ["WEBHOOK_SECRET"].encode("utf-8")).hexdigest()
     public_url = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
     webhook_url = public_url + "/telegram"
 
