@@ -511,6 +511,17 @@ async def remove_all_cmd(update, context):
         )
         return
     try:
+        # Best-effort unmute users recorded as not yet verified before deleting their state.
+        group_rows = get("fj_group_settings")
+        for group_row in group_rows:
+            gid = int(group_row["group_id"])
+            for state_row in get("fj_user_states", group_id=gid):
+                uid = int(state_row["user_id"])
+                if uid > 0 and not state_row.get("verified", False):
+                    try:
+                        await unmute(context.bot, gid, uid)
+                    except TelegramError as e:
+                        log.warning("Could not unmute %s in %s during reset: %s", uid, gid, e)
         # Remove child records first, then group settings and admin allowlist.
         db.table("fj_verifications").delete().neq("group_id", 0).execute()
         db.table("fj_user_states").delete().neq("group_id", 0).execute()
