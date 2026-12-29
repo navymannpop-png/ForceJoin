@@ -165,7 +165,7 @@ async def on_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await prompt_user(context.bot, gid, user, miss)
 
 async def start(update, context):
-    await update.effective_message.reply_text("ForceJoin is running. Add me as admin in the main group and required chats, then run /setmain.")
+    await update.effective_message.reply_text("ForceJoin is running. In your enforcement group send /Setupg1. Then, inside each required channel/group, send /addg1-1, /addg1-2, etc. Finally send /startforceg1 in the enforcement group. I must be an admin in every chat.")
 
 async def help_cmd(update, context):
     await update.effective_message.reply_text(
