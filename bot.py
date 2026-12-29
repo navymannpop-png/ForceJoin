@@ -235,11 +235,13 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # In the bot's private chat, an allowlisted admin can add a channel by its numeric chat ID.
         # Example: /addg1-1 -1001234567890
         if chat.type == "private":
-            if len(context.args) != 1 or not context.args[0].lstrip("-").isdigit():
+            # This handler is a MessageHandler, not a CommandHandler; context.args is None.
+            command_args = msg.text.strip().split()[1:]
+            if len(command_args) != 1 or not command_args[0].lstrip("-").isdigit():
                 await msg.reply_text(f"Usage: /add{alias}-{slot} CHANNEL_ID\nExample: /add{alias}-{slot} -1001234567890")
                 return
             try:
-                target_id = int(context.args[0])
+                target_id = int(command_args[0])
                 target = await context.bot.get_chat(target_id)
                 if target.type not in ("channel", "group", "supergroup"):
                     await msg.reply_text("That ID is not a Telegram channel or group.")
@@ -259,7 +261,7 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 }, "group_id,target_chat_id")
                 await msg.reply_text(f"✅ Added {title} ({target.id}) as {alias} target #{slot} for enforcement group {gid}.")
             except (TelegramError, ValueError) as e:
-                log.warning("Private numbered target setup failed for %s: %s", context.args[0] if context.args else "", e)
+                log.warning("Private numbered target setup failed for %s: %s", command_args[0] if command_args else "", e)
                 await msg.reply_text("❌ I couldn't add that chat. Check the channel ID and make sure I am an admin with permission to create invite links.")
             return
 
