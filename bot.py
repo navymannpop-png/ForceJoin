@@ -498,6 +498,36 @@ async def adminslist_cmd(update, context):
     ids = sorted(set(OWNER_IDS) | {int(row["user_id"]) for row in rows})
     await update.effective_message.reply_text("Authorized admin IDs:\n" + ("\n".join(str(uid) for uid in ids) if ids else "No admins configured."))
 
+async def remove_all_cmd(update, context):
+    user = update.effective_user
+    if not user or user.id not in OWNER_IDS:
+        return
+    if not context.args or context.args[0].lower() != "confirm":
+        await update.effective_message.reply_text(
+            "⚠️ This will erase ALL ForceJoin setup: every g1/g2 group alias, target chat, "
+            "group setting, verification record, user state, and added admin. "
+            "Your OWNER_IDS owner access will remain.\n"
+            "To permanently reset the bot, send /remove confirm."
+        )
+        return
+    try:
+        # Remove child records first, then group settings and admin allowlist.
+        db.table("fj_verifications").delete().neq("group_id", 0).execute()
+        db.table("fj_user_states").delete().neq("group_id", 0).execute()
+        db.table("fj_target_chats").delete().neq("group_id", 0).execute()
+        db.table("fj_group_aliases").delete().neq("alias", "").execute()
+        db.table("fj_group_settings").delete().neq("group_id", 0).execute()
+        db.table("fj_admins").delete().neq("user_id", 0).execute()
+    except Exception:
+        log.exception("Full ForceJoin reset failed")
+        await update.effective_message.reply_text("❌ Reset failed. Some data may remain; check the service logs.")
+        return
+    await update.effective_message.reply_text(
+        "✅ ForceJoin has been reset. All g1/g2 setups, target chats, settings, verification data, "
+        "and added admins have been removed. Only OWNER_IDS owner access remains. Start again with /Setupg1."
+    )
+
+
 async def main():
     import asyncio
     from aiohttp import web
@@ -508,6 +538,7 @@ async def main():
     app.add_handler(CommandHandler("addadmin", addadmin_cmd))
     app.add_handler(CommandHandler("removeadmin", removeadmin_cmd))
     app.add_handler(CommandHandler("adminslist", adminslist_cmd))
+    app.add_handler(CommandHandler("remove", remove_all_cmd))
     app.add_handler(CommandHandler("addchannel", addchannel_start))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
     app.add_handler(MessageHandler(
