@@ -1,0 +1,267 @@
+import logging, os
+from datetime import datetime, timedelta, timezone
+from html import escape
+from dotenv import load_dotenv
+from supabase import create_client
+from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatMemberStatus, ParseMode
+from telegram.error import TelegramError
+from telegram.ext import Application, ChatMemberHandler, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("forcejoin")
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
+PRESENT = {ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
+
+def get(table, **where):
+    q = db.table(table).select("*")
+    for k, v in where.items(): q = q.eq(k, v)
+    return q.execute().data or []
+
+def upsert(table, data, conflict):
+    return db.table(table).upsert(data, on_conflict=conflict).execute().data or []
+
+def settings(gid):
+    found = get("fj_group_settings", group_id=gid)
+    return found[0] if found else None
+
+def targets(gid): return get("fj_target_chats", group_id=gid)
+
+def present(member):
+    return member.status in PRESENT or (member.status == ChatMemberStatus.RESTRICTED and member.is_member)
+
+async def member_of(bot, chat_id, uid):
+    try: return present(await bot.get_chat_member(chat_id, uid))
+    except TelegramError as e:
+        log.warning("Membership check failed for %s in %s: %s", uid, chat_id, e)
+        return False
+
+async def missing(bot, gid, uid):
+    result = []
+    for target in targets(gid):
+        if not await member_of(bot, target["target_chat_id"], uid): result.append(target)
+    return result
+
+async def admin(bot, gid, uid):
+    if uid in OWNER_IDS: return True
+    try:
+        m = await bot.get_chat_member(gid, uid)
+        return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except TelegramError: return False
+
+def mention(user):
+    return f'<a href="tg://user?id={user.id}">{escape(user.full_name or "there")}</a>'
+
+async def mute(bot, gid, uid):
+    await bot.restrict_chat_member(gid, uid, ChatPermissions(can_send_messages=False),
+                                   until_date=datetime.now(timezone.utc) + timedelta(days=365))
+
+async def unmute(bot, gid, uid):
+    await bot.restrict_chat_member(gid, uid, ChatPermissions.all_permissions())
+
+def prompt(settings_row, user, missing_rows):
+    template = settings_row.get("prompt_text") or (
+        "Dear, {user}!\nPlease join the chat(s) below to continue sending message(s) in this chat!\n"
+        "Then must press on 'Check & Unmute Me' button below!")
+    names = ", ".join(escape(t["title"]) for t in missing_rows)
+    return template.replace("{user}", mention(user)) + (f"\n\nStill missing: {names}" if names else "")
+
+def markup(settings_row, target_rows, gid, uid):
+    rows = []
+    label = settings_row.get("join_button_text") or "Join Chat"
+    for t in target_rows:
+        if t.get("invite_url"): rows.append([InlineKeyboardButton(label, url=t["invite_url"])])
+    rows.append([InlineKeyboardButton("Check & Unmute Me!", callback_data=f"verify:{gid}:{uid}")])
+    return InlineKeyboardMarkup(rows)
+
+async def complete(bot, gid, user, record=None):
+    await unmute(bot, gid, user.id)
+    upsert("fj_user_states", {"group_id":gid,"user_id":user.id,"verified":True,
+           "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
+    if record is None:
+        found = get("fj_verifications", group_id=gid, user_id=user.id)
+        record = found[0] if found else None
+    if record and record.get("active"):
+        try:
+            await bot.edit_message_text(f"{mention(user)}\n\n✅ <b>Verified &amp; Unmuted</b>",
+                chat_id=gid, message_id=record["message_id"], parse_mode=ParseMode.HTML, reply_markup=None)
+        except TelegramError as e: log.info("Prompt edit skipped: %s", e)
+        upsert("fj_verifications", {"group_id":gid,"user_id":user.id,
+               "message_id":record["message_id"],"active":False}, "group_id,user_id")
+
+async def prompt_user(bot, gid, user, missing_rows):
+    cfg = settings(gid)
+    if not cfg or not cfg["enabled"] or not missing_rows: return
+    await mute(bot, gid, user.id)
+    upsert("fj_user_states", {"group_id":gid,"user_id":user.id,"verified":False,
+           "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
+    old = get("fj_verifications", group_id=gid, user_id=user.id)
+    text = prompt(cfg, user, missing_rows)
+    keys = markup(cfg, targets(gid), gid, user.id)
+    if old and old[0]["active"]:
+        try:
+            await bot.edit_message_text(text, chat_id=gid, message_id=old[0]["message_id"],
+                                        parse_mode=ParseMode.HTML, reply_markup=keys)
+            return
+        except TelegramError: pass
+    sent = await bot.send_message(gid, text, parse_mode=ParseMode.HTML, reply_markup=keys)
+    upsert("fj_verifications", {"group_id":gid,"user_id":user.id,
+           "message_id":sent.message_id,"active":True}, "group_id,user_id")
+
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if not msg or not chat or not user or user.is_bot: return
+    cfg = settings(chat.id)
+    if not cfg or not cfg["enabled"] or await admin(context.bot, chat.id, user.id): return
+    miss = await missing(context.bot, chat.id, user.id)
+    if not miss:
+        state = get("fj_user_states", group_id=chat.id, user_id=user.id)
+        if state and not state[0]["verified"]: await complete(context.bot, chat.id, user)
+        return
+    try: await msg.delete()
+    except TelegramError as e: log.warning("Delete failed: %s", e)
+    await prompt_user(context.bot, chat.id, user, miss)
+
+async def verify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try: _, g, u = q.data.split(":"); gid, uid = int(g), int(u)
+    except Exception:
+        await q.answer("Invalid verification.", show_alert=True); return
+    if q.from_user.id != uid:
+        await q.answer("This button is not for you.", show_alert=True); return
+    miss = await missing(context.bot, gid, uid)
+    if miss:
+        await q.answer("Please join all required chats first.", show_alert=True)
+        cfg = settings(gid)
+        if cfg:
+            try: await q.edit_message_text(prompt(cfg, q.from_user, miss), parse_mode=ParseMode.HTML,
+                         reply_markup=markup(cfg, targets(gid), gid, uid))
+            except TelegramError: pass
+        return
+    await complete(context.bot, gid, q.from_user)
+    await q.answer("Verified! You are unmuted.")
+
+async def on_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    change = update.chat_member
+    if not change: return
+    target_id, user = change.chat.id, change.new_chat_member.user
+    if user.is_bot: return
+    for link in get("fj_target_chats", target_chat_id=target_id):
+        gid = link["group_id"]; cfg = settings(gid)
+        if not cfg or not cfg["enabled"]: continue
+        miss = await missing(context.bot, gid, user.id)
+        state = get("fj_user_states", group_id=gid, user_id=user.id)
+        if not miss:
+            if state and not state[0]["verified"]: await complete(context.bot, gid, user)
+        elif state and state[0]["verified"]:
+            await prompt_user(context.bot, gid, user, miss)
+
+async def start(update, context):
+    await update.effective_message.reply_text("ForceJoin is running. Add me as admin in the main group and required chats, then run /setmain.")
+
+async def help_cmd(update, context):
+    await update.effective_message.reply_text(
+        "Admin commands in the main group:\n/setmain\n/addchat @username_or_chat_id\n"
+        "/removechat chat_id_or_username\n/listchats\n/forcejoin\n/disableforcejoin\n"
+        "/setmessage text containing {user}\n/setbuttons Join Chat\n/status")
+
+async def require_admin(update, context):
+    chat, user = update.effective_chat, update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await update.effective_message.reply_text("Run this command in the main group."); return False
+    if not await admin(context.bot, chat.id, user.id):
+        await update.effective_message.reply_text("Only group admins can use this command."); return False
+    upsert("fj_group_settings", {"group_id":chat.id}, "group_id")
+    return True
+
+async def setmain(update, context):
+    if await require_admin(update, context):
+        await update.effective_message.reply_text("This group is registered as the main group.")
+
+async def addchat(update, context):
+    if not await require_admin(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /addchat @username_or_chat_id"); return
+    raw = context.args[0]
+    try:
+        target = await context.bot.get_chat(int(raw) if raw.lstrip("-").isdigit() else raw)
+        url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
+        if not url:
+            try: url = await context.bot.export_chat_invite_link(target.id)
+            except TelegramError: pass
+        if not url:
+            await update.effective_message.reply_text("Could not obtain invite link. Give me invite-link permission in that chat."); return
+        upsert("fj_target_chats", {"group_id":update.effective_chat.id,"target_chat_id":target.id,
+            "title":target.title or target.full_name or str(target.id),"username":target.username,
+            "invite_url":url}, "group_id,target_chat_id")
+        await update.effective_message.reply_text(f"Added {target.title or target.full_name or target.id}. Ensure I am an admin there.")
+    except (TelegramError, ValueError) as e:
+        await update.effective_message.reply_text(f"Could not add chat: {e}")
+
+async def removechat(update, context):
+    if not await require_admin(update, context): return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /removechat chat_id_or_username"); return
+    raw = context.args[0].lstrip("@")
+    found = next((t for t in targets(update.effective_chat.id)
+        if str(t["target_chat_id"]) == raw or (t.get("username") or "").lower() == raw.lower()), None)
+    if not found:
+        await update.effective_message.reply_text("Chat not found."); return
+    db.table("fj_target_chats").delete().eq("id", found["id"]).execute()
+    await update.effective_message.reply_text(f"Removed {found['title']}.")
+
+async def listchats(update, context):
+    if not await require_admin(update, context): return
+    ts = targets(update.effective_chat.id)
+    await update.effective_message.reply_text("Required chats:\n" + ("\n".join(
+        f"• {t['title']} ({t['target_chat_id']})" for t in ts) if ts else "None configured."))
+
+async def toggle(update, context, enabled):
+    if not await require_admin(update, context): return
+    db.table("fj_group_settings").update({"enabled":enabled}).eq("group_id", update.effective_chat.id).execute()
+    await update.effective_message.reply_text("ForceJoin " + ("enabled." if enabled else "disabled."))
+
+async def forcejoin(update, context): await toggle(update, context, True)
+async def disableforcejoin(update, context): await toggle(update, context, False)
+
+async def setmessage(update, context):
+    if not await require_admin(update, context): return
+    value = update.effective_message.text.partition(" ")[2].strip()
+    if not value or "{user}" not in value:
+        await update.effective_message.reply_text("Include {user} for the clickable user mention."); return
+    db.table("fj_group_settings").update({"prompt_text":value}).eq("group_id", update.effective_chat.id).execute()
+    await update.effective_message.reply_text("Prompt updated.")
+
+async def setbuttons(update, context):
+    if not await require_admin(update, context): return
+    value = " ".join(context.args).strip()
+    if not value:
+        await update.effective_message.reply_text("Usage: /setbuttons Join Chat"); return
+    db.table("fj_group_settings").update({"join_button_text":value}).eq("group_id", update.effective_chat.id).execute()
+    await update.effective_message.reply_text("Join button label updated.")
+
+async def status(update, context):
+    if not await require_admin(update, context): return
+    cfg = settings(update.effective_chat.id)
+    await update.effective_message.reply_text(
+        f"ForceJoin: {'ON' if cfg and cfg['enabled'] else 'OFF'}\n"
+        f"Required chats: {len(targets(update.effective_chat.id))}\nGroup ID: {update.effective_chat.id}")
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    for name, fn in [("setmain",setmain),("addchat",addchat),("removechat",removechat),
+        ("listchats",listchats),("forcejoin",forcejoin),("disableforcejoin",disableforcejoin),
+        ("setmessage",setmessage),("setbuttons",setbuttons),("status",status)]:
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(verify, pattern=r"^verify:"))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, on_message))
+    log.info("ForceJoin bot starting")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__": main()
