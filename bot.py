@@ -1,4 +1,5 @@
 import hashlib
+import re
 import logging, os
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -166,13 +167,101 @@ async def start(update, context):
 
 async def help_cmd(update, context):
     await update.effective_message.reply_text(
-        "Quick setup:\n"
-        "1) In your main group, run /setup\n"
-        "2) Open my private chat and send /addchannel\n"
-        "3) Forward a post from the required channel to me. Repeat /addchannel for each channel.\n\n"
-        "I must be an admin in the main group and every required channel.\n"
-        "Manual option: /addchat @channel1 @channel2\n"
-        "Other commands: /listchats, /status, /removechat, /disableforcejoin, /forcejoin.")
+        "Simple setup:\\n"
+        "1) In the enforcement group: /Setupg1\\n"
+        "2) In each required channel/group: /addg1-1, /addg1-2, etc.\\n"
+        "3) In the enforcement group: /startforceg1\\n"
+        "Stop it with /stopforceg1. Use g2, g3, etc. for other enforcement groups.\\n\\n"
+        "I must be an admin in the enforcement group and every target chat.\\n"
+        "Legacy commands remain available: /setup, /addchat, /listchats, /status.")
+
+
+def alias_group(alias):
+    rows = get("fj_group_aliases", alias=alias)
+    return rows[0]["group_id"] if rows else None
+
+async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if not msg or not chat or not msg.text:
+        return
+    raw = msg.text.strip().split()[0]
+    sm = re.fullmatch(r"/setupg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
+    am = re.fullmatch(r"/addg(\\d+)-(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
+    onm = re.fullmatch(r"/startforceg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
+    offm = re.fullmatch(r"/stopforceg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
+
+    if sm:
+        alias = "g" + sm.group(1)
+        if chat.type not in ("group", "supergroup"):
+            await msg.reply_text("Run /SetupgN inside the group where members should be muted and unmuted.")
+            return
+        if not update.effective_user or not await admin(context.bot, chat.id, update.effective_user.id):
+            await msg.reply_text("Only an admin of this group can set it up.")
+            return
+        existing = get("fj_group_aliases", alias=alias)
+        if existing and int(existing[0]["group_id"]) != chat.id:
+            await msg.reply_text(f"{alias} is already assigned to another enforcement group. Choose another number.")
+            return
+        upsert("fj_group_settings", {"group_id": chat.id, "enabled": False}, "group_id")
+        upsert("fj_group_aliases", {"alias": alias, "group_id": chat.id}, "alias")
+        await msg.reply_text(
+            f"✅ {alias} is linked to this enforcement group. ForceJoin is OFF.\\n"
+            f"Now send /add{alias}-1 and /add{alias}-2 inside each required channel/group.\\n"
+            f"Then use /startforce{alias} to enable it."
+        )
+        return
+
+    if am:
+        alias, slot = "g" + am.group(1), int(am.group(2))
+        gid = alias_group(alias)
+        if gid is None:
+            await msg.reply_text(f"{alias} is not set up yet. Run /Setup{alias} in the enforcement group first.")
+            return
+        if chat.type not in ("group", "supergroup", "channel"):
+            await msg.reply_text("Send this command inside the target group or channel.")
+            return
+        try:
+            bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+                await msg.reply_text("Make me an admin in this target chat first, then resend the command.")
+                return
+            if chat.type in ("group", "supergroup"):
+                if not update.effective_user or not await admin(context.bot, chat.id, update.effective_user.id):
+                    await msg.reply_text("Only a target-chat admin can add this chat.")
+                    return
+            target = await context.bot.get_chat(chat.id)
+            invite_url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
+            if not invite_url:
+                invite_url = await context.bot.export_chat_invite_link(target.id)
+            title = target.title or str(target.id)
+            upsert("fj_target_chats", {
+                "group_id": gid, "target_chat_id": target.id, "title": title,
+                "username": target.username, "invite_url": invite_url
+            }, "group_id,target_chat_id")
+            await context.bot.send_message(chat.id, f"✅ Added this chat as {alias} target #{slot} for enforcement group {gid}.")
+        except TelegramError as e:
+            log.warning("Numbered target setup failed for %s: %s", chat.id, e)
+            await context.bot.send_message(chat.id, "I couldn't add this chat. Check that I am an admin and can create invite links, then resend the command.")
+        return
+
+    if onm or offm:
+        alias = "g" + (onm or offm).group(1)
+        gid = alias_group(alias)
+        if gid is None:
+            await msg.reply_text(f"{alias} is not set up yet. Run /Setup{alias} first.")
+            return
+        if chat.type not in ("group", "supergroup") or chat.id != gid:
+            await msg.reply_text(f"Run this command inside the enforcement group assigned to {alias}.")
+            return
+        if not update.effective_user or not await admin(context.bot, gid, update.effective_user.id):
+            await msg.reply_text("Only an enforcement-group admin can change ForceJoin.")
+            return
+        enabled = bool(onm)
+        if enabled and not targets(gid):
+            await msg.reply_text(f"No target chats are configured for {alias}. Add at least one with /add{alias}-1 first.")
+            return
+        db.table("fj_group_settings").update({"enabled": enabled}).eq("group_id", gid).execute()
+        await msg.reply_text(f"✅ ForceJoin {alias} is now {'ON' if enabled else 'OFF'}.")
 
 async def require_admin(update, context):
     chat, user = update.effective_chat, update.effective_user
@@ -363,6 +452,10 @@ async def main():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("addchannel", addchannel_start))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex(r"(?i)^/(?:setupg\\d+|addg\\d+-\\d+|startforceg\\d+|stopforceg\\d+)(?:@\\w+)?(?:\\s|$)"),
+        numbered_command
+    ))
     for name, fn in [("setup",setup),("setmain",setmain),("addchat",addchat),("removechat",removechat),
         ("listchats",listchats),("forcejoin",forcejoin),("disableforcejoin",disableforcejoin),
         ("setmessage",setmessage),("setbuttons",setbuttons),("status",status)]:
