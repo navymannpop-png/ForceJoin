@@ -250,7 +250,10 @@ async def status(update, context):
         f"ForceJoin: {'ON' if cfg and cfg['enabled'] else 'OFF'}\n"
         f"Required chats: {len(targets(update.effective_chat.id))}\nGroup ID: {update.effective_chat.id}")
 
-def main():
+async def main():
+    import asyncio
+    from aiohttp import web
+
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -261,7 +264,50 @@ def main():
     app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(verify, pattern=r"^verify:"))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, on_message))
-    log.info("ForceJoin bot starting")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
-if __name__ == "__main__": main()
+    webhook_secret = os.environ["WEBHOOK_SECRET"]
+    public_url = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+    webhook_url = public_url + "/telegram"
+
+    async def health(_request):
+        return web.json_response({"status": "ok", "service": "forcejoin"})
+
+    async def telegram_webhook(request):
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != webhook_secret:
+            raise web.HTTPUnauthorized(text="Invalid webhook secret")
+        try:
+            payload = await request.json()
+            update = Update.de_json(payload, app.bot)
+            await app.update_queue.put(update)
+        except Exception:
+            log.exception("Failed to accept Telegram update")
+            raise web.HTTPBadRequest(text="Invalid Telegram update")
+        return web.Response(text="ok")
+
+    server = web.Application()
+    server.router.add_get("/healthz", health)
+    server.router.add_post("/telegram", telegram_webhook)
+    runner = web.AppRunner(server)
+    await app.initialize()
+    await app.start()
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000")))
+    await site.start()
+    await app.bot.set_webhook(
+        url=webhook_url,
+        allowed_updates=Update.ALL_TYPES,
+        secret_token=webhook_secret,
+        drop_pending_updates=False,
+    )
+    log.info("ForceJoin webhook service listening on %s", webhook_url)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await app.bot.delete_webhook()
+        await runner.cleanup()
+        await app.stop()
+        await app.shutdown()
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(main())
