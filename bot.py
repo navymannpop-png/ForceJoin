@@ -1,3 +1,4 @@
+import hashlib
 import logging, os
 from datetime import datetime, timedelta, timezone
 from html import escape
