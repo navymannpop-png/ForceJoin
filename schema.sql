@@ -49,3 +49,12 @@ create table if not exists public.fj_group_aliases (
 );
 
 alter table public.fj_group_aliases enable row level security;
+
+
+create table if not exists public.fj_admins (
+  user_id bigint primary key,
+  added_by bigint not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.fj_admins enable row level security;
