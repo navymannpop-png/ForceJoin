@@ -496,7 +496,7 @@ async def adminslist_cmd(update, context):
     if not user or not is_allowed_admin(user.id): return
     rows = get("fj_admins")
     ids = sorted(set(OWNER_IDS) | {int(row["user_id"]) for row in rows})
-    await update.effective_message.reply_text("Authorized admin IDs:\\n" + ("\\n".join(str(uid) for uid in ids) if ids else "No admins configured."))
+    await update.effective_message.reply_text("Authorized admin IDs:\n" + ("\n".join(str(uid) for uid in ids) if ids else "No admins configured."))
 
 async def main():
     import asyncio
