@@ -166,9 +166,11 @@ async def start(update, context):
 
 async def help_cmd(update, context):
     await update.effective_message.reply_text(
-        "Admin commands in the main group:\n/setmain\n/addchat @username_or_chat_id\n"
-        "/removechat chat_id_or_username\n/listchats\n/forcejoin\n/disableforcejoin\n"
-        "/setmessage text containing {user}\n/setbuttons Join Chat\n/status")
+        "Quick setup (main group):\n"
+        "1) /setup\n"
+        "2) /addchat @channel1 @channel2\n\n"
+        "I must be admin in the main group and every required chat.\n"
+        "Other commands: /listchats, /status, /removechat @channel, /disableforcejoin, /forcejoin.")
 
 async def require_admin(update, context):
     chat, user = update.effective_chat, update.effective_user
@@ -179,29 +181,44 @@ async def require_admin(update, context):
     upsert("fj_group_settings", {"group_id":chat.id}, "group_id")
     return True
 
+async def setup(update, context):
+    if not await require_admin(update, context): return
+    gid = update.effective_chat.id
+    db.table("fj_group_settings").update({"enabled":True}).eq("group_id", gid).execute()
+    await update.effective_message.reply_text(
+        "✅ Main group set up and ForceJoin enabled.\n"
+        "Now add required chats in one command:\n/addchat @channel1 @channel2")
+
 async def setmain(update, context):
-    if await require_admin(update, context):
-        await update.effective_message.reply_text("This group is registered as the main group.")
+    await setup(update, context)
 
 async def addchat(update, context):
     if not await require_admin(update, context): return
     if not context.args:
-        await update.effective_message.reply_text("Usage: /addchat @username_or_chat_id"); return
-    raw = context.args[0]
-    try:
-        target = await context.bot.get_chat(int(raw) if raw.lstrip("-").isdigit() else raw)
-        url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
-        if not url:
-            try: url = await context.bot.export_chat_invite_link(target.id)
-            except TelegramError: pass
-        if not url:
-            await update.effective_message.reply_text("Could not obtain invite link. Give me invite-link permission in that chat."); return
-        upsert("fj_target_chats", {"group_id":update.effective_chat.id,"target_chat_id":target.id,
-            "title":target.title or target.full_name or str(target.id),"username":target.username,
-            "invite_url":url}, "group_id,target_chat_id")
-        await update.effective_message.reply_text(f"Added {target.title or target.full_name or target.id}. Ensure I am an admin there.")
-    except (TelegramError, ValueError) as e:
-        await update.effective_message.reply_text(f"Could not add chat: {e}")
+        await update.effective_message.reply_text("Usage: /addchat @channel1 @channel2"); return
+    added, failed = [], []
+    for raw in context.args:
+        try:
+            target = await context.bot.get_chat(int(raw) if raw.lstrip("-").isdigit() else raw)
+            url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
+            if not url:
+                try: url = await context.bot.export_chat_invite_link(target.id)
+                except TelegramError: pass
+            if not url:
+                failed.append(f"{raw}: no invite link (grant invite-link permission)")
+                continue
+            upsert("fj_target_chats", {"group_id":update.effective_chat.id,"target_chat_id":target.id,
+                "title":target.title or target.full_name or str(target.id),"username":target.username,
+                "invite_url":url}, "group_id,target_chat_id")
+            added.append(target.title or target.full_name or str(target.id))
+        except (TelegramError, ValueError) as e:
+            failed.append(f"{raw}: {e}")
+    if added:
+        db.table("fj_group_settings").update({"enabled":True}).eq("group_id", update.effective_chat.id).execute()
+    result = ("✅ Added: " + ", ".join(added) if added else "No chats added.")
+    if failed: result += "\n⚠️ Could not add: " + "; ".join(failed)
+    result += "\nMake sure I am an admin in every added chat."
+    await update.effective_message.reply_text(result)
 
 async def removechat(update, context):
     if not await require_admin(update, context): return
@@ -259,7 +276,7 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    for name, fn in [("setmain",setmain),("addchat",addchat),("removechat",removechat),
+    for name, fn in [("setup",setup),("setmain",setmain),("addchat",addchat),("removechat",removechat),
         ("listchats",listchats),("forcejoin",forcejoin),("disableforcejoin",disableforcejoin),
         ("setmessage",setmessage),("setbuttons",setbuttons),("status",status)]:
         app.add_handler(CommandHandler(name, fn))
