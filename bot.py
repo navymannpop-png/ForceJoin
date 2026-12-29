@@ -50,12 +50,22 @@ async def missing(bot, gid, uid):
         if not await member_of(bot, target["target_chat_id"], uid): result.append(target)
     return result
 
+def is_allowed_admin(uid):
+    if not uid:
+        return False
+    if uid in OWNER_IDS:
+        return True
+    return bool(get("fj_admins", user_id=uid))
+
 async def admin(bot, gid, uid):
-    if uid in OWNER_IDS: return True
+    return is_allowed_admin(uid)
+
+async def telegram_chat_admin(bot, gid, uid):
     try:
         m = await bot.get_chat_member(gid, uid)
         return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-    except TelegramError: return False
+    except TelegramError:
+        return False
 
 def mention(user):
     return f'<a href="tg://user?id={user.id}">{escape(user.full_name or "there")}</a>'
@@ -165,9 +175,11 @@ async def on_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await prompt_user(context.bot, gid, user, miss)
 
 async def start(update, context):
+    if not is_allowed_admin(update.effective_user.id if update.effective_user else None): return
     await update.effective_message.reply_text("ForceJoin is running. In your enforcement group send /Setupg1. Then, inside each required channel/group, send /addg1-1, /addg1-2, etc. Finally send /startforceg1 in the enforcement group. I must be an admin in every chat.")
 
 async def help_cmd(update, context):
+    if not is_allowed_admin(update.effective_user.id if update.effective_user else None): return
     await update.effective_message.reply_text(
         "Simple setup:\n"
         "1) In the enforcement group: /Setupg1\n"
@@ -184,7 +196,7 @@ def alias_group(alias):
 
 async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, chat = update.effective_message, update.effective_chat
-    if not msg or not chat or not msg.text:
+    if not msg or not chat or not msg.text or not is_allowed_admin(update.effective_user.id if update.effective_user else None):
         return
     raw = msg.text.strip().split()[0]
     sm = re.fullmatch(r"/setupg(\d+)(?:@\w+)?", raw, re.IGNORECASE)
@@ -197,8 +209,8 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat.type not in ("group", "supergroup"):
             await msg.reply_text("Run /SetupgN inside the group where members should be muted and unmuted.")
             return
-        if not update.effective_user or not await admin(context.bot, chat.id, update.effective_user.id):
-            await msg.reply_text("Only an admin of this group can set it up.")
+        if not update.effective_user or not await telegram_chat_admin(context.bot, chat.id, update.effective_user.id):
+            await msg.reply_text("You must also be a Telegram admin in this enforcement group.")
             return
         existing = get("fj_group_aliases", alias=alias)
         if existing and int(existing[0]["group_id"]) != chat.id:
@@ -228,8 +240,8 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.reply_text("Make me an admin in this target chat first, then resend the command.")
                 return
             if chat.type in ("group", "supergroup"):
-                if not update.effective_user or not await admin(context.bot, chat.id, update.effective_user.id):
-                    await msg.reply_text("Only a target-chat admin can add this chat.")
+                if not update.effective_user or not await telegram_chat_admin(context.bot, chat.id, update.effective_user.id):
+                    await msg.reply_text("You must also be a Telegram admin in this target group.")
                     return
             target = await context.bot.get_chat(chat.id)
             invite_url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
@@ -256,8 +268,8 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chat.type not in ("group", "supergroup") or chat.id != gid:
             await msg.reply_text(f"Run this command inside the enforcement group assigned to {alias}.")
             return
-        if not update.effective_user or not await admin(context.bot, gid, update.effective_user.id):
-            await msg.reply_text("Only an enforcement-group admin can change ForceJoin.")
+        if not update.effective_user or not await telegram_chat_admin(context.bot, gid, update.effective_user.id):
+            await msg.reply_text("You must also be a Telegram admin in this enforcement group.")
             return
         enabled = bool(onm)
         if enabled and not targets(gid):
@@ -268,10 +280,12 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def require_admin(update, context):
     chat, user = update.effective_chat, update.effective_user
+    if not is_allowed_admin(user.id if user else None):
+        return False
     if chat.type not in ("group", "supergroup"):
         await update.effective_message.reply_text("Run this command in the main group."); return False
-    if not await admin(context.bot, chat.id, user.id):
-        await update.effective_message.reply_text("Only group admins can use this command."); return False
+    if not await telegram_chat_admin(context.bot, chat.id, user.id):
+        await update.effective_message.reply_text("You must also be a Telegram admin in this group."); return False
     upsert("fj_group_settings", {"group_id":chat.id}, "group_id")
     return True
 
@@ -320,7 +334,8 @@ async def addchat(update, context):
 
 
 async def addchannel_start(update, context):
-    uid = update.effective_user.id
+    uid = update.effective_user.id if update.effective_user else None
+    if not is_allowed_admin(uid): return
     links = get("fj_user_states", user_id=-uid)
     if not links:
         await update.effective_message.reply_text("First run /setup in each main group you want to configure.")
@@ -356,7 +371,7 @@ async def addchannel_start(update, context):
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     user = update.effective_user
-    if not msg or not user or user.is_bot:
+    if not msg or not user or user.is_bot or not is_allowed_admin(user.id):
         return
     links = get("fj_user_states", user_id=-user.id)
     pending = [row for row in links if row.get("verified") is False]
@@ -446,6 +461,43 @@ async def status(update, context):
         f"ForceJoin: {'ON' if cfg and cfg['enabled'] else 'OFF'}\n"
         f"Required chats: {len(targets(update.effective_chat.id))}\nGroup ID: {update.effective_chat.id}")
 
+
+async def addadmin_cmd(update, context):
+    user = update.effective_user
+    if not user or user.id not in OWNER_IDS: return
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /addadmin USER_ID")
+        return
+    uid = int(context.args[0])
+    if uid <= 0:
+        await update.effective_message.reply_text("Enter a valid positive Telegram user ID.")
+        return
+    if uid in OWNER_IDS or get("fj_admins", user_id=uid):
+        await update.effective_message.reply_text("That user is already an admin.")
+        return
+    db.table("fj_admins").insert({"user_id": uid, "added_by": user.id}).execute()
+    await update.effective_message.reply_text(f"✅ Admin {uid} added.")
+
+async def removeadmin_cmd(update, context):
+    user = update.effective_user
+    if not user or user.id not in OWNER_IDS: return
+    if not context.args or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /removeadmin USER_ID")
+        return
+    uid = int(context.args[0])
+    if uid in OWNER_IDS:
+        await update.effective_message.reply_text("The bot owner cannot be removed.")
+        return
+    db.table("fj_admins").delete().eq("user_id", uid).execute()
+    await update.effective_message.reply_text(f"✅ Admin {uid} removed (if they were listed).")
+
+async def adminslist_cmd(update, context):
+    user = update.effective_user
+    if not user or not is_allowed_admin(user.id): return
+    rows = get("fj_admins")
+    ids = sorted(set(OWNER_IDS) | {int(row["user_id"]) for row in rows})
+    await update.effective_message.reply_text("Authorized admin IDs:\\n" + ("\\n".join(str(uid) for uid in ids) if ids else "No admins configured."))
+
 async def main():
     import asyncio
     from aiohttp import web
@@ -453,6 +505,9 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("addadmin", addadmin_cmd))
+    app.add_handler(CommandHandler("removeadmin", removeadmin_cmd))
+    app.add_handler(CommandHandler("adminslist", adminslist_cmd))
     app.add_handler(CommandHandler("addchannel", addchannel_start))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
     app.add_handler(MessageHandler(
