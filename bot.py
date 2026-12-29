@@ -231,19 +231,34 @@ async def addchannel_start(update, context):
     uid = update.effective_user.id
     links = get("fj_user_states", user_id=-uid)
     if not links:
-        await update.effective_message.reply_text("First run /setup in your main group, then come back here.")
+        await update.effective_message.reply_text("First run /setup in each main group you want to configure.")
         return
-    # A single admin can configure one main group with this private workflow.
     group_ids = list(dict.fromkeys(row["group_id"] for row in links))
-    if len(group_ids) != 1:
-        await update.effective_message.reply_text("Your account is linked to more than one group. Please use /addchat in the intended group.")
+    requested = None
+    if context.args:
+        try:
+            requested = int(context.args[0])
+        except ValueError:
+            await update.effective_message.reply_text("Usage: /addchannel [group_id]")
+            return
+        if requested not in group_ids:
+            await update.effective_message.reply_text("That group is not linked to your account. Run /setup in that group first.")
+            return
+    elif len(group_ids) > 1:
+        choices = "\\n".join(str(gid) for gid in group_ids)
+        await update.effective_message.reply_text(
+            "You have set up multiple groups. Choose which group this channel belongs to:\\n"
+            + choices + "\\nExample: /addchannel -1001234567890"
+        )
         return
-    gid = group_ids[0]
-    upsert("fj_user_states", {"group_id":gid, "user_id":-uid, "verified":False,
+    else:
+        requested = group_ids[0]
+    upsert("fj_user_states", {"group_id":requested, "user_id":-uid, "verified":False,
         "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
     await update.effective_message.reply_text(
-        "Please forward an actual post from the channel here (use Telegram's Forward option, not copy/paste). "
-        "Make sure I am already an admin in that channel. Send /addchannel again for the next channel."
+        f"Adding a required channel to group {requested}. Please forward an actual post from that channel here "
+        "(Telegram Forward, not copy/paste). Make sure I am already an admin in that channel. "
+        "Repeat /addchannel for each channel; include the group ID if you manage multiple groups."
     )
 
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -252,8 +267,13 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not msg or not user or user.is_bot:
         return
     links = get("fj_user_states", user_id=-user.id)
-    if not links or links[0].get("verified") is not False:
+    pending = [row for row in links if row.get("verified") is False]
+    if not pending:
         return
+    if len(pending) > 1:
+        await msg.reply_text("You have pending setup requests for multiple groups. Send /addchannel [group_id] to choose the group first.")
+        return
+    link = pending[0]
     origin = getattr(msg, "forward_origin", None)
     if not origin or getattr(origin, "type", None) != "channel":
         await msg.reply_text("I couldn't detect a channel. Please forward a real post using Telegram's Forward option.")
@@ -263,7 +283,7 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         target = await context.bot.get_chat(source_chat.id)
         bot_member = await context.bot.get_chat_member(target.id, context.bot.id)
         if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-            await msg.reply_text("I am not an admin in that channel yet. Add me as an admin, then send /addchannel and forward the post again.")
+            await msg.reply_text("I am not an admin in that channel yet. Add me as an admin, then send /addchannel [group_id] and forward the post again.")
             return
         invite_url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
         if not invite_url:
@@ -272,19 +292,18 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except TelegramError:
                 invite_url = None
         if not invite_url:
-            await msg.reply_text("I found the channel, but couldn't get an invite link. Give me permission to invite users in that channel, then send /addchannel and forward again.")
+            await msg.reply_text("I found the channel, but couldn't get an invite link. Give me permission to invite users in that channel, then send /addchannel [group_id] and forward again.")
             return
-        gid = links[0]["group_id"]
+        gid = link["group_id"]
         title = target.title or str(target.id)
         upsert("fj_target_chats", {"group_id":gid, "target_chat_id":target.id,
             "title":title, "username":target.username, "invite_url":invite_url}, "group_id,target_chat_id")
-        # Consume this one-channel request. Start /addchannel again for another channel.
         upsert("fj_user_states", {"group_id":gid, "user_id":-user.id, "verified":True,
             "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
-        await msg.reply_text(f"✅ Added {title} to your main group. Send /addchannel to add another channel.")
+        await msg.reply_text(f"✅ Added {title} to group {gid}. Send /addchannel [group_id] to add another channel.")
     except TelegramError as e:
         log.warning("Forwarded channel setup failed: %s", e)
-        await msg.reply_text("I couldn't access that channel. Confirm I am an admin there, then send /addchannel and forward a post again.")
+        await msg.reply_text("I couldn't access that channel. Confirm I am an admin there, then send /addchannel [group_id] and forward a post again.")
 
 async def removechat(update, context):
     if not await require_admin(update, context): return
