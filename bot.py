@@ -231,8 +231,40 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if gid is None:
             await msg.reply_text(f"{alias} is not set up yet. Run /Setup{alias} in the enforcement group first.")
             return
+
+        # In the bot's private chat, an allowlisted admin can add a channel by its numeric chat ID.
+        # Example: /addg1-1 -1001234567890
+        if chat.type == "private":
+            if len(context.args) != 1 or not context.args[0].lstrip("-").isdigit():
+                await msg.reply_text(f"Usage: /add{alias}-{slot} CHANNEL_ID\nExample: /add{alias}-{slot} -1001234567890")
+                return
+            try:
+                target_id = int(context.args[0])
+                target = await context.bot.get_chat(target_id)
+                if target.type not in ("channel", "group", "supergroup"):
+                    await msg.reply_text("That ID is not a Telegram channel or group.")
+                    return
+                bot_member = await context.bot.get_chat_member(target.id, context.bot.id)
+                if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+                    await msg.reply_text("I must be an admin in that channel/group before you add it.")
+                    return
+                invite_url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
+                if not invite_url:
+                    invite_url = await context.bot.export_chat_invite_link(target.id)
+                title = target.title or str(target.id)
+                db.table("fj_target_chats").delete().eq("group_id", gid).eq("slot", slot).execute()
+                upsert("fj_target_chats", {
+                    "group_id": gid, "slot": slot, "target_chat_id": target.id, "title": title,
+                    "username": target.username, "invite_url": invite_url
+                }, "group_id,target_chat_id")
+                await msg.reply_text(f"✅ Added {title} ({target.id}) as {alias} target #{slot} for enforcement group {gid}.")
+            except (TelegramError, ValueError) as e:
+                log.warning("Private numbered target setup failed for %s: %s", context.args[0] if context.args else "", e)
+                await msg.reply_text("❌ I couldn't add that chat. Check the channel ID and make sure I am an admin with permission to create invite links.")
+            return
+
         if chat.type not in ("group", "supergroup", "channel"):
-            await msg.reply_text("Send this command inside the target group or channel.")
+            await msg.reply_text("Use this command in a target group/channel, or send it to me privately with the channel ID.")
             return
         try:
             bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
@@ -258,7 +290,6 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.warning("Numbered target setup failed for %s: %s", chat.id, e)
             await context.bot.send_message(chat.id, "I couldn't add this chat. Check that I am an admin and can create invite links, then resend the command.")
         return
-
     if onm or offm:
         alias = "g" + (onm or offm).group(1)
         gid = alias_group(alias)
