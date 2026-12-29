@@ -16,7 +16,8 @@ create table if not exists public.fj_target_chats (
   username text,
   invite_url text,
   created_at timestamptz not null default now(),
-  unique(group_id, target_chat_id)
+  unique(group_id, target_chat_id),
+  unique(group_id, slot)
 );
 
 create table if not exists public.fj_user_states (
