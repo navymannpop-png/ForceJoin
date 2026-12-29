@@ -31,7 +31,9 @@ def settings(gid):
     found = get("fj_group_settings", group_id=gid)
     return found[0] if found else None
 
-def targets(gid): return get("fj_target_chats", group_id=gid)
+def targets(gid):
+    rows = get("fj_target_chats", group_id=gid)
+    return sorted(rows, key=lambda row: (row.get("slot") is None, row.get("slot") or 0, row.get("id") or 0))
 
 def present(member):
     return member.status in PRESENT or (member.status == ChatMemberStatus.RESTRICTED and member.is_member)
@@ -167,12 +169,12 @@ async def start(update, context):
 
 async def help_cmd(update, context):
     await update.effective_message.reply_text(
-        "Simple setup:\\n"
-        "1) In the enforcement group: /Setupg1\\n"
-        "2) In each required channel/group: /addg1-1, /addg1-2, etc.\\n"
-        "3) In the enforcement group: /startforceg1\\n"
-        "Stop it with /stopforceg1. Use g2, g3, etc. for other enforcement groups.\\n\\n"
-        "I must be an admin in the enforcement group and every target chat.\\n"
+        "Simple setup:\n"
+        "1) In the enforcement group: /Setupg1\n"
+        "2) In each required channel/group: /addg1-1, /addg1-2, etc.\n"
+        "3) In the enforcement group: /startforceg1\n"
+        "Stop it with /stopforceg1. Use g2, g3, etc. for other enforcement groups.\n\n"
+        "I must be an admin in the enforcement group and every target chat.\n"
         "Legacy commands remain available: /setup, /addchat, /listchats, /status.")
 
 
@@ -185,10 +187,10 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not chat or not msg.text:
         return
     raw = msg.text.strip().split()[0]
-    sm = re.fullmatch(r"/setupg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
-    am = re.fullmatch(r"/addg(\\d+)-(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
-    onm = re.fullmatch(r"/startforceg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
-    offm = re.fullmatch(r"/stopforceg(\\d+)(?:@\\w+)?", raw, re.IGNORECASE)
+    sm = re.fullmatch(r"/setupg(\d+)(?:@\w+)?", raw, re.IGNORECASE)
+    am = re.fullmatch(r"/addg(\d+)-(\d+)(?:@\w+)?", raw, re.IGNORECASE)
+    onm = re.fullmatch(r"/startforceg(\d+)(?:@\w+)?", raw, re.IGNORECASE)
+    offm = re.fullmatch(r"/stopforceg(\d+)(?:@\w+)?", raw, re.IGNORECASE)
 
     if sm:
         alias = "g" + sm.group(1)
@@ -205,8 +207,8 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upsert("fj_group_settings", {"group_id": chat.id, "enabled": False}, "group_id")
         upsert("fj_group_aliases", {"alias": alias, "group_id": chat.id}, "alias")
         await msg.reply_text(
-            f"✅ {alias} is linked to this enforcement group. ForceJoin is OFF.\\n"
-            f"Now send /add{alias}-1 and /add{alias}-2 inside each required channel/group.\\n"
+            f"✅ {alias} is linked to this enforcement group. ForceJoin is OFF.\n"
+            f"Now send /add{alias}-1 and /add{alias}-2 inside each required channel/group.\n"
             f"Then use /startforce{alias} to enable it."
         )
         return
@@ -234,8 +236,9 @@ async def numbered_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not invite_url:
                 invite_url = await context.bot.export_chat_invite_link(target.id)
             title = target.title or str(target.id)
+            db.table("fj_target_chats").delete().eq("group_id", gid).eq("slot", slot).execute()
             upsert("fj_target_chats", {
-                "group_id": gid, "target_chat_id": target.id, "title": title,
+                "group_id": gid, "slot": slot, "target_chat_id": target.id, "title": title,
                 "username": target.username, "invite_url": invite_url
             }, "group_id,target_chat_id")
             await context.bot.send_message(chat.id, f"✅ Added this chat as {alias} target #{slot} for enforcement group {gid}.")
@@ -334,10 +337,10 @@ async def addchannel_start(update, context):
             await update.effective_message.reply_text("That group is not linked to your account. Run /setup in that group first.")
             return
     elif len(group_ids) > 1:
-        choices = "\\n".join(str(gid) for gid in group_ids)
+        choices = "\n".join(str(gid) for gid in group_ids)
         await update.effective_message.reply_text(
-            "You have set up multiple groups. Choose which group this channel belongs to:\\n"
-            + choices + "\\nExample: /addchannel -1001234567890"
+            "You have set up multiple groups. Choose which group this channel belongs to:\n"
+            + choices + "\nExample: /addchannel -1001234567890"
         )
         return
     else:
@@ -453,7 +456,7 @@ async def main():
     app.add_handler(CommandHandler("addchannel", addchannel_start))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
     app.add_handler(MessageHandler(
-        filters.TEXT & filters.Regex(r"(?i)^/(?:setupg\\d+|addg\\d+-\\d+|startforceg\\d+|stopforceg\\d+)(?:@\\w+)?(?:\\s|$)"),
+        filters.TEXT & filters.Regex(r"(?i)^/(?:setupg\d+|addg\d+-\d+|startforceg\d+|stopforceg\d+)(?:@\w+)?(?:\s|$)"),
         numbered_command
     ))
     for name, fn in [("setup",setup),("setmain",setmain),("addchat",addchat),("removechat",removechat),
