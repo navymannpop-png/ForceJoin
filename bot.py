@@ -166,11 +166,13 @@ async def start(update, context):
 
 async def help_cmd(update, context):
     await update.effective_message.reply_text(
-        "Quick setup (main group):\n"
-        "1) /setup\n"
-        "2) /addchat @channel1 @channel2\n\n"
-        "I must be admin in the main group and every required chat.\n"
-        "Other commands: /listchats, /status, /removechat @channel, /disableforcejoin, /forcejoin.")
+        "Quick setup:\n"
+        "1) In your main group, run /setup\n"
+        "2) Open my private chat and send /addchannel\n"
+        "3) Forward a post from the required channel to me. Repeat /addchannel for each channel.\n\n"
+        "I must be an admin in the main group and every required channel.\n"
+        "Manual option: /addchat @channel1 @channel2\n"
+        "Other commands: /listchats, /status, /removechat, /disableforcejoin, /forcejoin.")
 
 async def require_admin(update, context):
     chat, user = update.effective_chat, update.effective_user
@@ -185,9 +187,13 @@ async def setup(update, context):
     if not await require_admin(update, context): return
     gid = update.effective_chat.id
     db.table("fj_group_settings").update({"enabled":True}).eq("group_id", gid).execute()
+    # Negative user IDs are reserved for private setup links; real Telegram user IDs are positive.
+    upsert("fj_user_states", {"group_id":gid, "user_id":-update.effective_user.id,
+        "verified":True, "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
     await update.effective_message.reply_text(
-        "✅ Main group set up and ForceJoin enabled.\n"
-        "Now add required chats in one command:\n/addchat @channel1 @channel2")
+        "✅ Main group set up and ForceJoin enabled.\n\n"
+        "Now open my private chat and send /addchannel, then forward a post from the channel. "
+        "Repeat for each required channel. I must already be an admin in each channel.")
 
 async def setmain(update, context):
     await setup(update, context)
@@ -219,6 +225,66 @@ async def addchat(update, context):
     if failed: result += "\n⚠️ Could not add: " + "; ".join(failed)
     result += "\nMake sure I am an admin in every added chat."
     await update.effective_message.reply_text(result)
+
+
+async def addchannel_start(update, context):
+    uid = update.effective_user.id
+    links = get("fj_user_states", user_id=-uid)
+    if not links:
+        await update.effective_message.reply_text("First run /setup in your main group, then come back here.")
+        return
+    # A single admin can configure one main group with this private workflow.
+    group_ids = list(dict.fromkeys(row["group_id"] for row in links))
+    if len(group_ids) != 1:
+        await update.effective_message.reply_text("Your account is linked to more than one group. Please use /addchat in the intended group.")
+        return
+    gid = group_ids[0]
+    upsert("fj_user_states", {"group_id":gid, "user_id":-uid, "verified":False,
+        "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
+    await update.effective_message.reply_text(
+        "Please forward an actual post from the channel here (use Telegram's Forward option, not copy/paste). "
+        "Make sure I am already an admin in that channel. Send /addchannel again for the next channel."
+    )
+
+async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or user.is_bot:
+        return
+    links = get("fj_user_states", user_id=-user.id)
+    if not links or links[0].get("verified") is not False:
+        return
+    origin = getattr(msg, "forward_origin", None)
+    if not origin or getattr(origin, "type", None) != "channel":
+        await msg.reply_text("I couldn't detect a channel. Please forward a real post using Telegram's Forward option.")
+        return
+    source_chat = origin.chat
+    try:
+        target = await context.bot.get_chat(source_chat.id)
+        bot_member = await context.bot.get_chat_member(target.id, context.bot.id)
+        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            await msg.reply_text("I am not an admin in that channel yet. Add me as an admin, then send /addchannel and forward the post again.")
+            return
+        invite_url = target.invite_link or (f"https://t.me/{target.username}" if target.username else None)
+        if not invite_url:
+            try:
+                invite_url = await context.bot.export_chat_invite_link(target.id)
+            except TelegramError:
+                invite_url = None
+        if not invite_url:
+            await msg.reply_text("I found the channel, but couldn't get an invite link. Give me permission to invite users in that channel, then send /addchannel and forward again.")
+            return
+        gid = links[0]["group_id"]
+        title = target.title or str(target.id)
+        upsert("fj_target_chats", {"group_id":gid, "target_chat_id":target.id,
+            "title":title, "username":target.username, "invite_url":invite_url}, "group_id,target_chat_id")
+        # Consume this one-channel request. Start /addchannel again for another channel.
+        upsert("fj_user_states", {"group_id":gid, "user_id":-user.id, "verified":True,
+            "updated_at":datetime.now(timezone.utc).isoformat()}, "group_id,user_id")
+        await msg.reply_text(f"✅ Added {title} to your main group. Send /addchannel to add another channel.")
+    except TelegramError as e:
+        log.warning("Forwarded channel setup failed: %s", e)
+        await msg.reply_text("I couldn't access that channel. Confirm I am an admin there, then send /addchannel and forward a post again.")
 
 async def removechat(update, context):
     if not await require_admin(update, context): return
@@ -276,6 +342,8 @@ async def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("addchannel", addchannel_start))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
     for name, fn in [("setup",setup),("setmain",setmain),("addchat",addchat),("removechat",removechat),
         ("listchats",listchats),("forcejoin",forcejoin),("disableforcejoin",disableforcejoin),
         ("setmessage",setmessage),("setbuttons",setbuttons),("status",status)]:
