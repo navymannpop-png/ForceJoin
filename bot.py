@@ -86,7 +86,7 @@ def prompt(settings_row, user, missing_rows):
 
 def markup(settings_row, target_rows, gid, uid):
     rows = []
-    label = settings_row.get("join_button_text") or "Join Chat"
+    label = settings_row.get("join_button_text") or "Join Channel"
     for t in target_rows:
         if t.get("invite_url"): rows.append([InlineKeyboardButton(label, url=t["invite_url"])])
     rows.append([InlineKeyboardButton("Check & Unmute Me!", callback_data=f"verify:{gid}:{uid}")])
@@ -483,7 +483,7 @@ async def setbuttons(update, context):
     if not await require_admin(update, context): return
     value = " ".join(context.args).strip()
     if not value:
-        await update.effective_message.reply_text("Usage: /setbuttons Join Chat"); return
+        await update.effective_message.reply_text("Usage: /setbuttons Join Channel"); return
     db.table("fj_group_settings").update({"join_button_text":value}).eq("group_id", update.effective_chat.id).execute()
     await update.effective_message.reply_text("Join button label updated.")
 
