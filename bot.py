@@ -128,7 +128,8 @@ async def prompt_user(bot, gid, user, missing_rows):
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not chat or not user or user.is_bot: return
+    # Telegram service notifications use the reserved service user ID 777000; never treat them as members.
+    if not msg or not chat or not user or user.is_bot or user.id == 777000 or msg.sender_chat: return
     cfg = settings(chat.id)
     if not cfg or not cfg["enabled"] or await admin(context.bot, chat.id, user.id): return
     miss = await missing(context.bot, chat.id, user.id)
